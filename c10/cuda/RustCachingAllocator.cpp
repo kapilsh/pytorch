@@ -33,6 +33,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -52,6 +53,11 @@ using Context = std::shared_ptr<GatheredContext>;
 // Rust, so they park it here and the C++ caller rethrows it once the library
 // call returns, as if the callback had thrown through the allocator.
 thread_local std::exception_ptr pending_exception;
+// A MemPool allocator's failed free, kept apart: the library logs it and
+// carries on, except in cca_empty_cache, which reports CCA_CALLBACK_ERROR.
+thread_local std::exception_ptr pending_free_exception;
+thread_local std::string pending_free_message;
+
 template <typename R, typename F>
 R guarded(R fallback, const F& f) noexcept {
   try {
@@ -79,9 +85,13 @@ void rethrowPending() {
 }
 
 void check(cca_status status) {
+  auto free_exception = std::exchange(pending_free_exception, nullptr);
   rethrowPending();
   if (status == CCA_OK) {
     return;
+  }
+  if (status == CCA_CALLBACK_ERROR && free_exception) {
+    std::rethrow_exception(free_exception);
   }
   std::string msg = cca_last_error();
   TORCH_CHECK_WITH(OutOfMemoryError, status != CCA_OUT_OF_MEMORY, msg);
@@ -394,6 +404,18 @@ TraceEntry traceEntry(const cca_trace_entry& e) {
   te.internal_metadata_ = str(e.internal_metadata);
   return te;
 }
+
+struct RustPoolState : AllocatorState {
+  explicit RustPoolState(cca_pool_state* s) : state(s) {}
+  ~RustPoolState() override {
+    cca_pool_state_free(state);
+  }
+  RustPoolState(const RustPoolState&) = delete;
+  RustPoolState(RustPoolState&&) = delete;
+  RustPoolState& operator=(const RustPoolState&) = delete;
+  RustPoolState& operator=(RustPoolState&&) = delete;
+  cca_pool_state* state;
+};
 
 class RustCachingAllocator : public CUDAAllocator {
  public:
@@ -928,42 +950,222 @@ class RustCachingAllocator : public CUDAAllocator {
         dropFunction<Fn>);
   }
 
+  // ---- private pools and graph capture ----
+
+  void createOrIncrefPool(
+      c10::DeviceIndex device,
+      MempoolId_t mempool_id,
+      std::shared_ptr<CUDAAllocator> allocator) override {
+    if (!allocator) {
+      check(cca_create_or_incref_pool(a(), device, pool(mempool_id), nullptr));
+      return;
+    }
+    using Owner = std::shared_ptr<CUDAAllocator>;
+    cca_pool_allocator pa{};
+    pa.user = new Owner(std::move(allocator));
+    pa.alloc = [](void* u, size_t size, int8_t, uintptr_t s) {
+      return guarded<void*>(nullptr, [&] {
+        return (*static_cast<Owner*>(u))
+            ->raw_alloc_with_stream(size, stream(s));
+      });
+    };
+    pa.free = [](void* u, void* ptr, int8_t, uintptr_t) -> const char* {
+      try {
+        (*static_cast<Owner*>(u))->raw_delete(ptr);
+        return nullptr;
+      } catch (...) {
+        if (!pending_free_exception) {
+          pending_free_exception = std::current_exception();
+        }
+        try {
+          throw;
+        } catch (const std::exception& e) {
+          pending_free_message = e.what();
+        } catch (...) {
+          pending_free_message = "Unknown exception";
+        }
+        return pending_free_message.c_str();
+      }
+    };
+    pa.drop = dropFunction<Owner>;
+    check(cca_create_or_incref_pool(a(), device, pool(mempool_id), &pa));
+  }
+
+  void releasePool(c10::DeviceIndex device, MempoolId_t mempool_id) override {
+    check(cca_release_pool(a(), device, pool(mempool_id)));
+  }
+
+  int getPoolUseCount(c10::DeviceIndex device, MempoolId_t mempool_id)
+      override {
+    int out = 0;
+    check(cca_pool_use_count(a(), device, pool(mempool_id), &out));
+    return out;
+  }
+
+  void setUseOnOOM(
+      c10::DeviceIndex device,
+      MempoolId_t mempool_id,
+      bool use_on_oom) override {
+    check(cca_set_use_on_oom(a(), device, pool(mempool_id), use_on_oom));
+  }
+
+  void setNoSplit(c10::DeviceIndex device, MempoolId_t mempool_id) override {
+    check(cca_set_no_split(a(), device, pool(mempool_id)));
+  }
+
+  void beginAllocateToPool(
+      c10::DeviceIndex device,
+      MempoolId_t mempool_id,
+      std::function<bool(cudaStream_t)> filter) override {
+    beginAllocate(device, mempool_id, std::move(filter), false);
+  }
+
+  void beginAllocateToPoolNoGrow(
+      c10::DeviceIndex device,
+      MempoolId_t mempool_id,
+      std::function<bool(cudaStream_t)> filter) override {
+    beginAllocate(device, mempool_id, std::move(filter), true);
+  }
+
+  void endAllocateToPool(c10::DeviceIndex device, MempoolId_t mempool_id)
+      override {
+    check(cca_end_allocate_to_pool(a(), device, pool(mempool_id)));
+  }
+
+  void markCaptureBegin(c10::DeviceIndex device) override {
+    check(cca_mark_capture_begin(a(), device, nullptr));
+  }
+
+  void markCaptureBegin(
+      c10::DeviceIndex device,
+      const CUDAGraphMemory::CaptureRegistration& r) {
+    cca_capture_registration reg{
+        r.capture_id,
+        r.parent_capture_id.has_value(),
+        r.parent_capture_id.value_or(0),
+        raw(r.primary_stream),
+        raw(r.parent_dependency_stream)};
+    check(cca_mark_capture_begin(a(), device, &reg));
+  }
+
+  void markCaptureEnd(c10::DeviceIndex device) override {
+    check(cca_mark_capture_end(a(), device, false, 0, nullptr));
+  }
+
+  size_t markCaptureEnd(c10::DeviceIndex device, CaptureId_t capture_id) {
+    size_t invalid_frees = 0;
+    check(cca_mark_capture_end(a(), device, true, capture_id, &invalid_frees));
+    return invalid_frees;
+  }
+
+  bool isCaptureContext(c10::DeviceIndex device) override {
+    auto* x = created();
+    // Before init() no CUDAGraph can have begun a capture.
+    if (!x || device < 0 || device >= cca_device_count(x)) {
+      return false;
+    }
+    bool out = false;
+    check(cca_is_capture_context(x, device, &out));
+    return out;
+  }
+
+  bool checkPoolLiveAllocations(
+      c10::DeviceIndex device,
+      MempoolId_t mempool_id,
+      const std::unordered_set<void*>& expected_live_allocations,
+      bool include_in_flight) override {
+    std::vector<uintptr_t> expected;
+    expected.reserve(expected_live_allocations.size());
+    for (void* p : expected_live_allocations) {
+      expected.push_back(reinterpret_cast<uintptr_t>(p));
+    }
+    bool out = false;
+    check(cca_check_pool_live_allocations(
+        a(),
+        device,
+        pool(mempool_id),
+        expected.data(),
+        expected.size(),
+        include_in_flight,
+        &out));
+    return out;
+  }
+
+  std::shared_ptr<AllocatorState> getCheckpointState(
+      c10::DeviceIndex device,
+      MempoolId_t id) override {
+    cca_pool_state* s = nullptr;
+    check(cca_checkpoint_state(a(), device, pool(id), &s));
+    return std::make_shared<RustPoolState>(s);
+  }
+
+  CheckpointDelta setCheckpointPoolState(
+      c10::DeviceIndex device,
+      std::shared_ptr<AllocatorState> as) override {
+    auto pps = std::dynamic_pointer_cast<RustPoolState>(as);
+    TORCH_CHECK(pps, "Expected PrivatePoolState");
+    void** freed = nullptr;
+    void** allocated = nullptr;
+    size_t num_freed = 0;
+    size_t num_allocated = 0;
+    check(cca_set_checkpoint_state(
+        a(),
+        device,
+        pps->state,
+        &freed,
+        &num_freed,
+        &allocated,
+        &num_allocated));
+    const auto freed_owner = own(static_cast<void*>(freed));
+    const auto allocated_owner = own(static_cast<void*>(allocated));
+    CheckpointDelta cpd;
+    cpd.ptrs_freed.assign(freed, freed + num_freed);
+    for (size_t i = 0; i < num_allocated; i++) {
+      cpd.dataptrs_allocd.emplace_back(
+          allocated[i],
+          allocated[i],
+          &local_raw_delete,
+          Device(DeviceType::CUDA, device));
+    }
+    return cpd;
+  }
+
+  void restoreExpandableSegment(
+      c10::DeviceIndex device,
+      cudaStream_t s,
+      MempoolId_t mempool_id,
+      bool is_small,
+      size_t address,
+      size_t reserve_size,
+      size_t segment_size,
+      Expandable_Segments_Handle_Type handle_type,
+      const std::vector<std::pair<size_t, size_t>>& mapped_ranges) override {
+    std::vector<size_t> ranges;
+    ranges.reserve(2 * mapped_ranges.size());
+    for (const auto& [offset, length] : mapped_ranges) {
+      ranges.push_back(offset);
+      ranges.push_back(length);
+    }
+    check(cca_restore_expandable_segment(
+        a(),
+        device,
+        raw(s),
+        pool(mempool_id),
+        is_small,
+        address,
+        reserve_size,
+        segment_size,
+        static_cast<int>(handle_type),
+        ranges.data(),
+        mapped_ranges.size()));
+  }
+
   // ---- not implemented yet ----
 
   void enablePeerAccess(
       c10::DeviceIndex /*dev*/,
       c10::DeviceIndex /*dev_to_access*/) override {
     notSupportedYet("Peer access");
-  }
-
-  void beginAllocateToPool(
-      c10::DeviceIndex /*device*/,
-      MempoolId_t /*mempool_id*/,
-      std::function<bool(cudaStream_t)> /*filter*/) override {
-    notSupportedYet("Memory pools");
-  }
-
-  void endAllocateToPool(
-      c10::DeviceIndex /*device*/,
-      MempoolId_t /*mempool_id*/) override {
-    notSupportedYet("Memory pools");
-  }
-
-  void releasePool(c10::DeviceIndex /*device*/, MempoolId_t /*mempool_id*/)
-      override {
-    notSupportedYet("Memory pools");
-  }
-
-  std::shared_ptr<AllocatorState> getCheckpointState(
-      c10::DeviceIndex /*device*/,
-      MempoolId_t /*id*/) override {
-    notSupportedYet("Checkpointing");
-  }
-
-  CheckpointDelta setCheckpointPoolState(
-      c10::DeviceIndex /*device*/,
-      std::shared_ptr<AllocatorState> /*pps*/) override {
-    notSupportedYet("Checkpointing");
   }
 
   // ---- copies ----
@@ -990,6 +1192,25 @@ class RustCachingAllocator : public CUDAAllocator {
   }
 
  private:
+  void beginAllocate(
+      c10::DeviceIndex device,
+      const MempoolId_t& mempool_id,
+      std::function<bool(cudaStream_t)> filter,
+      bool no_grow) {
+    using Fn = std::function<bool(cudaStream_t)>;
+    check(cca_begin_allocate_to_pool(
+        a(),
+        device,
+        pool(mempool_id),
+        [](void* f, uintptr_t s) {
+          return guarded(
+              false, [&] { return (*static_cast<Fn*>(f))(stream(s)); });
+        },
+        new Fn(std::move(filter)),
+        dropFunction<Fn>,
+        no_grow));
+  }
+
   bool hasExpandableSegments(int device) {
     bool out = false;
     check(cca_has_allocated_expandable_segments(
@@ -1029,6 +1250,16 @@ bool enabledByEnv() {
 
 bool mappedBySelf(const void* ptr) {
   return instance().mappedBySelf(ptr);
+}
+
+void markCaptureBegin(
+    c10::DeviceIndex device,
+    const CUDAGraphMemory::CaptureRegistration& registration) {
+  instance().markCaptureBegin(device, registration);
+}
+
+size_t markCaptureEnd(c10::DeviceIndex device, CaptureId_t capture_id) {
+  return instance().markCaptureEnd(device, capture_id);
 }
 
 size_t expandableSegmentsReservedBytes() {

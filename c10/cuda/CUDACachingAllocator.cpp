@@ -6273,6 +6273,12 @@ void markCaptureBegin(
     c10::DeviceIndex device,
     const CaptureRegistration& registration) {
   auto* current_allocator = CUDACachingAllocator::get();
+#ifdef USE_RUST_CCA
+  if (current_allocator == CUDACachingAllocator::Rust::allocator()) {
+    CUDACachingAllocator::Rust::markCaptureBegin(device, registration);
+    return;
+  }
+#endif
   if (current_allocator == &CUDACachingAllocator::Native::allocator) {
     CUDACachingAllocator::Native::allocator.markCaptureBegin(
         device, registration);
@@ -6283,6 +6289,11 @@ void markCaptureBegin(
 
 size_t markCaptureEnd(c10::DeviceIndex device, CaptureId_t capture_id) {
   auto* current_allocator = CUDACachingAllocator::get();
+#ifdef USE_RUST_CCA
+  if (current_allocator == CUDACachingAllocator::Rust::allocator()) {
+    return CUDACachingAllocator::Rust::markCaptureEnd(device, capture_id);
+  }
+#endif
   if (current_allocator == &CUDACachingAllocator::Native::allocator) {
     return CUDACachingAllocator::Native::allocator.markCaptureEnd(
         device, capture_id);
