@@ -9,6 +9,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/PeerToPeerAccess.h>
 #include <c10/cuda/impl/CUDAGraphMemory.h>
+#include <c10/cuda/impl/RustCachingAllocator.h>
 #include <c10/util/Gauge.h>
 #include <c10/util/Logging.h>
 #include <c10/util/ScopeExit.h>
@@ -6254,6 +6255,11 @@ void local_raw_delete(void* ptr) {
 } // namespace Native
 
 bool isMappedByNativeAllocator(const void* ptr) {
+#ifdef USE_RUST_CCA
+  if (get() == Rust::allocator()) {
+    return Rust::mappedBySelf(ptr);
+  }
+#endif
   return Native::allocator.mappedBySelf(ptr);
 }
 
@@ -6343,6 +6349,11 @@ struct BackendStaticInitializer {
       }
     }
     // Default fallback allocator.
+#ifdef USE_RUST_CCA
+    if (Rust::enabledByEnv()) {
+      return Rust::allocator();
+    }
+#endif
     return &Native::allocator;
   }
 
@@ -6403,11 +6414,20 @@ void setDefaultExpandableSegmentReserveFractionForClass(
 }
 
 size_t getExpandableSegmentsReservedBytes() {
-  return g_expandable_segments_reserved_bytes.load(std::memory_order_relaxed);
+  size_t bytes =
+      g_expandable_segments_reserved_bytes.load(std::memory_order_relaxed);
+#ifdef USE_RUST_CCA
+  bytes += Rust::expandableSegmentsReservedBytes();
+#endif
+  return bytes;
 }
 
 size_t getExpandableSegmentsCount() {
-  return g_expandable_segments_count.load(std::memory_order_relaxed);
+  size_t count = g_expandable_segments_count.load(std::memory_order_relaxed);
+#ifdef USE_RUST_CCA
+  count += Rust::expandableSegmentsCount();
+#endif
+  return count;
 }
 } // namespace cuda::CUDACachingAllocator
 } // namespace c10

@@ -1,0 +1,741 @@
+// CUDAAllocator over the Rust port of the CUDA caching allocator (rust-cca).
+//
+// The Rust library owns all allocator state and talks to the CUDA driver
+// itself; this file adapts its C interface (cca.h) to CUDAAllocator. PyTorch
+// stays the source of configuration (CUDAAllocatorConfig), streams, profiler
+// reporting, free-memory callbacks and Python contexts, which the library
+// reaches through the cca_host callbacks below.
+
+#ifdef USE_RUST_CCA
+
+#include <c10/cuda/impl/RustCachingAllocator.h>
+
+#include <c10/core/impl/GPUTrace.h>
+#include <c10/cuda/CUDAAllocatorConfig.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAFunctions.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/driver_api.h>
+#include <c10/util/CallOnce.h>
+#include <c10/util/Exception.h>
+#include <c10/util/Logging.h>
+#include <c10/util/env.h>
+#include <c10/util/flat_hash_map.h>
+#include <c10/util/static_tracepoint.h>
+
+#include <cca.h>
+
+#include <atomic>
+#include <cstdlib>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+TORCH_SDT_DECLARE_SEMAPHORE(malloc);
+TORCH_SDT_DECLARE_SEMAPHORE(free);
+
+namespace c10::cuda::CUDACachingAllocator::Rust {
+
+namespace {
+
+using c10::CachingAllocator::Stat;
+using c10::CachingAllocator::StatArray;
+using Context = std::shared_ptr<GatheredContext>;
+
+// An exception thrown by a host callback. Callbacks must not unwind into
+// Rust, so they park it here and the C++ caller rethrows it once the library
+// call returns, as if the callback had thrown through the allocator.
+thread_local std::exception_ptr pending_exception;
+template <typename R, typename F>
+R guarded(R fallback, const F& f) noexcept {
+  try {
+    return f();
+  } catch (...) {
+    if (!pending_exception) {
+      pending_exception = std::current_exception();
+    }
+    return fallback;
+  }
+}
+
+template <typename F>
+void guarded(const F& f) noexcept {
+  guarded(0, [&] {
+    f();
+    return 0;
+  });
+}
+
+void rethrowPending() {
+  if (pending_exception) {
+    std::rethrow_exception(std::exchange(pending_exception, nullptr));
+  }
+}
+
+void check(cca_status status) {
+  rethrowPending();
+  if (status == CCA_OK) {
+    return;
+  }
+  std::string msg = cca_last_error();
+  TORCH_CHECK_WITH(OutOfMemoryError, status != CCA_OUT_OF_MEMORY, msg);
+  TORCH_CHECK(
+      status != CCA_INVALID_ARGUMENT && status != CCA_CALLBACK_ERROR, msg);
+  if (status == CCA_BACKEND_ERROR) {
+    throw c10::AcceleratorError(
+        {__func__, __FILE__, static_cast<uint32_t>(__LINE__)},
+        cca_last_error_code(),
+        std::move(msg));
+  }
+  TORCH_INTERNAL_ASSERT(false, msg);
+}
+
+[[noreturn]] void notSupportedYet(const char* what) {
+  C10_THROW_ERROR(
+      NotImplementedError,
+      std::string(what) + " not supported by the Rust CUDA allocator yet");
+}
+
+// Owns an array the library allocated with malloc.
+struct FreeDeleter {
+  void operator()(void* p) const {
+    std::free(p); // NOLINT(cppcoreguidelines-no-malloc)
+  }
+};
+using Malloced = std::unique_ptr<void, FreeDeleter>;
+
+Malloced own(void* p) {
+  return Malloced(p);
+}
+
+cca_mempool_id pool(const MempoolId_t& id) {
+  return {id.first, id.second};
+}
+
+std::string str(cca_str s) {
+  return s.len ? std::string(s.data, s.len) : std::string();
+}
+
+uintptr_t raw(cudaStream_t stream) {
+  return reinterpret_cast<uintptr_t>(stream);
+}
+
+cudaStream_t stream(uintptr_t raw) {
+  // NOLINTNEXTLINE(performance-no-int-to-ptr)
+  return reinterpret_cast<cudaStream_t>(raw);
+}
+
+c10::DeviceIndex currentDevice() {
+  c10::DeviceIndex device = 0;
+  C10_CUDA_CHECK(c10::cuda::GetDevice(&device));
+  return device;
+}
+
+// Matches the C++ allocator: PYTORCH_NO_CUDA_MEMORY_CACHING bypasses the
+// cache, with plain cudaMalloc/cudaFree.
+bool forceUncachedAllocator() {
+  static bool force_uncached =
+      c10::utils::check_env("PYTORCH_NO_CUDA_MEMORY_CACHING") == true;
+  return force_uncached;
+}
+
+void* uncached_allocate(size_t size) {
+  void* devPtr = nullptr;
+  C10_CUDA_CHECK(cudaMalloc(&devPtr, size));
+  const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
+  if (interp) [[unlikely]] {
+    (*interp)->trace_gpu_memory_allocation(
+        c10::kCUDA, reinterpret_cast<uintptr_t>(devPtr));
+  }
+  return devPtr;
+}
+
+void uncached_delete(void* ptr) {
+  if (TORCH_SDT_IS_ENABLED(free)) {
+    TORCH_SDT_WITH_SEMAPHORE(free, ptr);
+  }
+  const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
+  if (interp) [[unlikely]] {
+    (*interp)->trace_gpu_memory_deallocation(
+        c10::kCUDA, reinterpret_cast<uintptr_t>(ptr));
+  }
+  C10_CUDA_CHECK(cudaFree(ptr));
+}
+
+void local_raw_delete(void* ptr);
+
+// ---- host callbacks ----
+
+using AcceleratorConfig = c10::CachingAllocator::AcceleratorAllocatorConfig;
+
+uintptr_t hostCurrentStream(void* /*user*/, int8_t device) {
+  return guarded<uintptr_t>(
+      0, [&] { return raw(getCurrentCUDAStream(device).stream()); });
+}
+
+bool hostFreeMemoryCallbacks(void* /*user*/) {
+  return guarded(false, [] {
+    bool freed = false;
+    for (const auto& name : FreeCudaMemoryCallbacksRegistry()->Keys()) {
+      freed |= FreeCudaMemoryCallbacksRegistry()->Create(name)->Execute();
+    }
+    return freed;
+  });
+}
+
+void hostReportMemoryUsage(
+    void* /*user*/,
+    uintptr_t ptr,
+    int64_t delta,
+    size_t total_allocated,
+    size_t total_reserved,
+    int8_t device) {
+  guarded([&] {
+    c10::reportMemoryUsageToProfiler(
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        reinterpret_cast<void*>(ptr),
+        delta,
+        total_allocated,
+        total_reserved,
+        c10::Device(c10::DeviceType::CUDA, device));
+  });
+}
+
+void hostReportOutOfMemory(
+    void* /*user*/,
+    int64_t alloc_size,
+    size_t total_allocated,
+    size_t total_reserved,
+    int8_t device) {
+  guarded([&] {
+    c10::reportOutOfMemoryToProfiler(
+        alloc_size,
+        total_allocated,
+        total_reserved,
+        c10::Device(c10::DeviceType::CUDA, device));
+  });
+}
+
+void hostReleaseContext(void* /*user*/, void* ctx) {
+  guarded([&] { delete static_cast<Context*>(ctx); });
+}
+
+size_t hostExpandableSegmentReserve(
+    void* /*user*/,
+    bool has_stream,
+    uintptr_t raw_stream,
+    size_t total_memory,
+    size_t full_reserve) {
+  return guarded(full_reserve, [&] {
+    if (!has_stream) {
+      return full_reserve;
+    }
+    const std::string reserve_class =
+        getExpandableSegmentReserveClassForStream(stream(raw_stream));
+    const auto decision =
+        CUDAAllocatorConfig::expandable_segments_reserve_decision(
+            reserve_class, total_memory);
+    if (decision.reserve_bytes.has_value() && !reserve_class.empty() &&
+        !decision.class_known) {
+      static std::mutex warn_mutex;
+      static ska::flat_hash_set<std::string> warned;
+      std::lock_guard<std::mutex> lock(warn_mutex);
+      if (warned.insert(reserve_class).second) {
+        TORCH_WARN(
+            "expandable_segments reserve class '",
+            reserve_class,
+            "' has no configured reserve in "
+            "expandable_segments_reserve_by_class; using the default reserve.");
+      }
+    }
+    return CUDAAllocatorConfig::clamp_reserve_bytes(decision, full_reserve);
+  });
+}
+
+size_t hostExpandableSegmentReserveClass(
+    void* /*user*/,
+    uintptr_t raw_stream,
+    char* buf,
+    size_t cap) {
+  return guarded<size_t>(0, [&] {
+    const std::string name =
+        getExpandableSegmentReserveClassForStream(stream(raw_stream));
+    name.copy(buf, cap);
+    return name.size();
+  });
+}
+
+void hostLog(void* /*user*/, int level, cca_str message) {
+  guarded([&] {
+    if (level == CCA_LOG_INFO) {
+      LOG(INFO) << str(message);
+    } else if (level == CCA_LOG_WARNING) {
+      LOG(WARNING) << str(message);
+    } else {
+      LOG(ERROR) << str(message);
+    }
+  });
+}
+
+// A configuration getter as a host callback.
+template <auto Getter>
+auto setting(void* /*user*/) {
+  return guarded(decltype(Getter()){}, Getter);
+}
+
+cca_host makeHost() {
+  cca_host h{};
+  h.current_stream = hostCurrentStream;
+  h.free_memory_callbacks = hostFreeMemoryCallbacks;
+  h.report_memory_usage = hostReportMemoryUsage;
+  h.report_out_of_memory = hostReportOutOfMemory;
+  h.release_context = hostReleaseContext;
+  h.max_split_size = setting<&AcceleratorConfig::max_split_size>;
+  h.max_non_split_rounding_size =
+      setting<&AcceleratorConfig::max_non_split_rounding_size>;
+  h.roundup_power2_divisions = [](void*, size_t size) {
+    return guarded<size_t>(
+        0, [&] { return AcceleratorConfig::roundup_power2_divisions(size); });
+  };
+  h.garbage_collection_threshold =
+      setting<&AcceleratorConfig::garbage_collection_threshold>;
+  h.large_segment_size = setting<&AcceleratorConfig::large_segment_size>;
+  h.expandable_segments = setting<&CUDAAllocatorConfig::expandable_segments>;
+  h.release_lock_on_cudamalloc =
+      setting<&CUDAAllocatorConfig::release_lock_on_cudamalloc>;
+  h.graph_capture_record_stream_reuse =
+      setting<&CUDAAllocatorConfig::graph_capture_record_stream_reuse>;
+  h.throw_on_cudamalloc_oom =
+      setting<&CUDAAllocatorConfig::throw_on_cudamalloc_oom>;
+  h.per_process_memory_fraction =
+      setting<&CUDAAllocatorConfig::per_process_memory_fraction>;
+  h.expandable_segment_reserve = hostExpandableSegmentReserve;
+  h.expandable_segment_reserve_class = hostExpandableSegmentReserveClass;
+  h.log = hostLog;
+  return h;
+}
+
+Stat stat(const cca_stat& s) {
+  Stat out;
+  out.current = s.current;
+  out.peak = s.peak;
+  out.allocated = s.allocated;
+  out.freed = s.freed;
+  return out;
+}
+
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
+StatArray stats(const cca_stat (&a)[3]) {
+  return {stat(a[0]), stat(a[1]), stat(a[2])};
+}
+
+// The caller still owns s.pools.
+DeviceStats deviceStats(const cca_device_stats& s) {
+  DeviceStats out;
+  out.allocation = stats(s.allocation);
+  out.segment = stats(s.segment);
+  out.active = stats(s.active);
+  out.inactive_split = stats(s.inactive_split);
+  out.allocated_bytes = stats(s.allocated_bytes);
+  out.reserved_bytes = stats(s.reserved_bytes);
+  out.active_bytes = stats(s.active_bytes);
+  out.inactive_split_bytes = stats(s.inactive_split_bytes);
+  out.requested_bytes = stats(s.requested_bytes);
+  out.num_alloc_retries = s.num_alloc_retries;
+  out.num_ooms = s.num_ooms;
+  out.oversize_allocations = stat(s.oversize_allocations);
+  out.oversize_segments = stat(s.oversize_segments);
+  out.num_sync_all_streams = s.num_sync_all_streams;
+  out.num_device_alloc = s.num_device_alloc;
+  out.num_device_free = s.num_device_free;
+  out.num_oom_rejections = s.num_oom_rejections;
+  out.max_split_size = s.max_split_size;
+  for (size_t i = 0; i < s.num_pools; i++) {
+    const auto& p = s.pools[i];
+    out.reserved_bytes_by_private_pools[{p.id.first, p.id.second}] =
+        stats(p.reserved_bytes);
+  }
+  return out;
+}
+
+class RustCachingAllocator : public CUDAAllocator {
+ public:
+  // The library is created on first use, so that loading libc10_cuda does not
+  // touch the CUDA driver.
+  cca_allocator* a() {
+    c10::call_once(create_once_, [this] {
+    // One driver table per process: the library calls the entry points it
+    // shares with c10's DriverAPI through that table.
+#define BIND_DRIVER_ENTRY(name, version) \
+  cca_bind_driver_entry(                 \
+      #name, reinterpret_cast<void* const*>(&DriverAPI::get()->name##_));
+      C10_LIBCUDA_DRIVER_API_REQUIRED(BIND_DRIVER_ENTRY)
+#undef BIND_DRIVER_ENTRY
+      cca_host host = makeHost();
+      cca_allocator* created = nullptr;
+      check(cca_create(&host, &created));
+      a_.store(created);
+    });
+    return a_.load();
+  }
+
+  // The library if it exists, for calls that are no-ops before init.
+  cca_allocator* created() const {
+    return a_.load();
+  }
+
+  void init(int device_count) override {
+    // The configuration is parsed on first use; parse it here so that a bad
+    // PYTORCH_CUDA_ALLOC_CONF raises now rather than inside the library.
+    CUDAAllocatorConfig::per_process_memory_fraction();
+    AcceleratorConfig::max_split_size();
+    check(cca_init(a(), device_count));
+  }
+
+  bool initialized() override {
+    auto* x = created();
+    return x && cca_device_count(x) > 0;
+  }
+
+  void malloc(
+      void** devPtr,
+      c10::DeviceIndex device,
+      size_t size,
+      cudaStream_t s) {
+    check(cca_malloc(a(), device, size, raw(s), devPtr));
+    const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
+    if (interp) [[unlikely]] {
+      (*interp)->trace_gpu_memory_allocation(
+          c10::kCUDA, reinterpret_cast<uintptr_t>(*devPtr));
+    }
+  }
+
+  void free(void* ptr) {
+    if (!ptr) {
+      return;
+    }
+    const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
+    if (interp && cca_owns(a(), ptr)) [[unlikely]] {
+      (*interp)->trace_gpu_memory_deallocation(
+          c10::kCUDA, reinterpret_cast<uintptr_t>(ptr));
+    }
+    check(cca_free(a(), ptr));
+  }
+
+  bool mappedBySelf(const void* ptr) {
+    auto* x = created();
+    return x && cca_mapped_by_self(x, ptr);
+  }
+
+  DataPtr allocate(size_t size) override {
+    constexpr size_t one_exa_bytes = 1152921504606846976ULL;
+    TORCH_CHECK_WITH(
+        OutOfMemoryError,
+        size < one_exa_bytes,
+        "CUDA out of memory. Tried to allocate more than 1EB memory.");
+    c10::DeviceIndex device = currentDevice();
+    void* devPtr = nullptr;
+    void (*deleteFunc)(void*) = &local_raw_delete;
+    CUDAStream s = cuda::getCurrentCUDAStream(device);
+    if (!isEnabled()) {
+      deleteFunc = &uncached_delete;
+      devPtr = uncached_allocate(size);
+    } else if (size != 0) {
+      malloc(&devPtr, device, size, s);
+    }
+    if (size && TORCH_SDT_IS_ENABLED(malloc)) {
+      TORCH_SDT_WITH_SEMAPHORE(malloc, devPtr, device, size, s.id());
+    }
+    return {devPtr, devPtr, deleteFunc, Device(DeviceType::CUDA, device)};
+  }
+
+  DataPtr allocateWithAddress(size_t size, void* addr) override {
+    c10::DeviceIndex device = currentDevice();
+    TORCH_CHECK(
+        !forceUncachedAllocator() && isEnabled(),
+        "Exact-address allocation is only supported by the native CUDA caching allocator");
+    void* devPtr = nullptr;
+    CUDAStream s = cuda::getCurrentCUDAStream(device);
+    if (size != 0) {
+      check(cca_malloc_with_address(
+          a(),
+          device,
+          size,
+          raw(s.stream()),
+          reinterpret_cast<uintptr_t>(addr),
+          &devPtr));
+      const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
+      if (interp) [[unlikely]] {
+        (*interp)->trace_gpu_memory_allocation(
+            c10::kCUDA, reinterpret_cast<uintptr_t>(devPtr));
+      }
+    }
+    if (size && TORCH_SDT_IS_ENABLED(malloc)) {
+      TORCH_SDT_WITH_SEMAPHORE(malloc, devPtr, device, size, s.id());
+    }
+    return {
+        devPtr, devPtr, &local_raw_delete, Device(DeviceType::CUDA, device)};
+  }
+
+  DeleterFnPtr raw_deleter() const override {
+    return isEnabled() ? &local_raw_delete : &uncached_delete;
+  }
+
+  void* raw_alloc(size_t nbytes) override {
+    if (nbytes == 0) {
+      return nullptr;
+    }
+    if (!isEnabled()) {
+      return uncached_allocate(nbytes);
+    }
+    void* r = nullptr;
+    c10::DeviceIndex device = currentDevice();
+    malloc(&r, device, nbytes, cuda::getCurrentCUDAStream(device));
+    return r;
+  }
+
+  void* raw_alloc_with_stream(size_t nbytes, cudaStream_t s) override {
+    if (nbytes == 0) {
+      return nullptr;
+    }
+    if (!isEnabled()) {
+      return uncached_allocate(nbytes);
+    }
+    void* r = nullptr;
+    malloc(&r, currentDevice(), nbytes, s);
+    return r;
+  }
+
+  void raw_delete(void* ptr) override {
+    if (!isEnabled()) {
+      uncached_delete(ptr);
+    } else {
+      free(ptr);
+    }
+  }
+
+  void copy_data(void* dest, const void* src, std::size_t count) const final {
+    C10_CUDA_CHECK(cudaMemcpyAsync(
+        dest,
+        src,
+        count,
+        cudaMemcpyDeviceToDevice,
+        cuda::getCurrentCUDAStream()));
+  }
+
+  double getMemoryFraction(c10::DeviceIndex device) override {
+    double out = 0;
+    check(cca_memory_fraction(a(), device, &out));
+    return out;
+  }
+
+  void setMemoryFraction(double fraction, c10::DeviceIndex device) override {
+    check(cca_set_memory_fraction(a(), fraction, device));
+  }
+
+  std::vector<StreamSegmentSize> getExpandableSegmentSizes(
+      c10::DeviceIndex device) override {
+    cca_stream_segment_size* sizes = nullptr;
+    size_t len = 0;
+    check(cca_expandable_segment_sizes(a(), device, &sizes, &len));
+    const auto owner = own(sizes);
+    std::vector<StreamSegmentSize> out;
+    out.reserve(len);
+    for (size_t i = 0; i < len; i++) {
+      out.emplace_back(
+          stream(sizes[i].stream), sizes[i].is_small_pool, sizes[i].total_size);
+    }
+    return out;
+  }
+
+  void enable(bool value) override {
+    enable_ = value;
+  }
+
+  bool isEnabled() const override {
+    return enable_ && !forceUncachedAllocator();
+  }
+
+  void cacheInfo(c10::DeviceIndex device, size_t* largestBlock) override {
+    check(cca_cache_info(a(), device, largestBlock));
+  }
+
+  void* getBaseAllocation(void* ptr, size_t* size) override {
+    void* base = nullptr;
+    check(cca_base_allocation(a(), ptr, &base, size));
+    return base;
+  }
+
+  void recordStream(const DataPtr& ptr, CUDAStream s) override {
+    // Null for empty tensors; other deleters are memory this allocator does
+    // not own, such as tensors shared from another process.
+    if (!ptr.get() || ptr.get_deleter() != &local_raw_delete) {
+      return;
+    }
+    check(cca_record_stream(a(), ptr.get(), raw(s.stream()), s.device_index()));
+  }
+
+  void emptyCache(MempoolId_t mempool_id) override {
+    if (auto* x = created()) {
+      check(cca_empty_cache(x, pool(mempool_id)));
+    }
+  }
+
+  DeviceStats getDeviceStats(c10::DeviceIndex device) override {
+    cca_device_stats s{};
+    check(cca_device_stats_get(a(), device, &s));
+    const auto owner = own(s.pools);
+    return deviceStats(s);
+  }
+
+  void resetAccumulatedStats(c10::DeviceIndex device) override {
+    check(cca_reset_accumulated_stats(a(), device));
+  }
+
+  void resetPeakStats(c10::DeviceIndex device) override {
+    check(cca_reset_peak_stats(a(), device));
+  }
+
+  // ---- not implemented yet ----
+
+  void enablePeerAccess(
+      c10::DeviceIndex /*dev*/,
+      c10::DeviceIndex /*dev_to_access*/) override {
+    notSupportedYet("Peer access");
+  }
+
+  void beginAllocateToPool(
+      c10::DeviceIndex /*device*/,
+      MempoolId_t /*mempool_id*/,
+      std::function<bool(cudaStream_t)> /*filter*/) override {
+    notSupportedYet("Memory pools");
+  }
+
+  void endAllocateToPool(
+      c10::DeviceIndex /*device*/,
+      MempoolId_t /*mempool_id*/) override {
+    notSupportedYet("Memory pools");
+  }
+
+  void releasePool(c10::DeviceIndex /*device*/, MempoolId_t /*mempool_id*/)
+      override {
+    notSupportedYet("Memory pools");
+  }
+
+  std::shared_ptr<AllocatorState> getCheckpointState(
+      c10::DeviceIndex /*device*/,
+      MempoolId_t /*id*/) override {
+    notSupportedYet("Checkpointing");
+  }
+
+  CheckpointDelta setCheckpointPoolState(
+      c10::DeviceIndex /*device*/,
+      std::shared_ptr<AllocatorState> /*pps*/) override {
+    notSupportedYet("Checkpointing");
+  }
+
+  SnapshotInfo snapshot(MempoolId_t /*mempool_id*/, bool /*include_traces*/)
+      override {
+    notSupportedYet("Snapshots");
+  }
+
+  void recordHistory(
+      bool /*enabled*/,
+      CreateContextFn /*context_recorder*/,
+      size_t /*alloc_trace_max_entries*/,
+      RecordContext /*when*/,
+      bool /*clearHistory*/,
+      const std::vector<std::string>& /*skip_actions*/) override {
+    notSupportedYet("Memory history");
+  }
+
+  void attachOutOfMemoryObserver(OutOfMemoryObserver /*observer*/) override {
+    notSupportedYet("Observers");
+  }
+
+  void attachOomRejectionObserver(OomRejectionObserver /*observer*/) override {
+    notSupportedYet("Observers");
+  }
+
+  void attachAllocatorTraceTracker(AllocatorTraceTracker /*tracker*/) override {
+    notSupportedYet("Observers");
+  }
+
+  // ---- copies ----
+
+  cudaError_t memcpyAsync(
+      void* dst,
+      int dstDevice,
+      const void* src,
+      int srcDevice,
+      size_t count,
+      cudaStream_t s,
+      bool p2p_enabled) override {
+    if (p2p_enabled || srcDevice == dstDevice ||
+        (!hasExpandableSegments(dstDevice) &&
+         !hasExpandableSegments(srcDevice))) {
+      return cudaMemcpyAsync(dst, src, count, cudaMemcpyDeviceToDevice, s);
+    }
+    // Without p2p, only cudaMemcpyPeerAsync handles memory not from cudaMalloc.
+    return cudaMemcpyPeerAsync(dst, dstDevice, src, srcDevice, count, s);
+  }
+
+  std::string name() override {
+    return "native";
+  }
+
+ private:
+  bool hasExpandableSegments(int device) {
+    bool out = false;
+    check(cca_has_allocated_expandable_segments(
+        a(), static_cast<int8_t>(device), &out));
+    return out;
+  }
+
+  c10::once_flag create_once_;
+  std::atomic<cca_allocator*> a_{nullptr};
+  bool enable_ = true;
+};
+
+// Constructed on first use (BackendStaticInitializer runs in another
+// translation unit) and intentionally leaked, like the library state.
+RustCachingAllocator& instance() {
+  static auto* allocator = new RustCachingAllocator();
+  return *allocator;
+}
+
+void local_raw_delete(void* ptr) {
+  if (TORCH_SDT_IS_ENABLED(free)) {
+    TORCH_SDT_WITH_SEMAPHORE(free, ptr);
+  }
+  instance().free(ptr);
+}
+
+} // namespace
+
+CUDAAllocator* allocator() {
+  return &instance();
+}
+
+bool enabledByEnv() {
+  return c10::utils::get_env("PYTORCH_CUDA_RUST_ALLOCATOR") == "1";
+}
+
+bool mappedBySelf(const void* ptr) {
+  return instance().mappedBySelf(ptr);
+}
+
+size_t expandableSegmentsReservedBytes() {
+  return cca_expandable_segments_reserved_bytes();
+}
+
+size_t expandableSegmentsCount() {
+  return cca_expandable_segments_count();
+}
+
+} // namespace c10::cuda::CUDACachingAllocator::Rust
+
+#endif // USE_RUST_CCA

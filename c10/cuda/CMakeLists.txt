@@ -96,6 +96,9 @@ if(NOT BUILD_LIBTORCHLESS)
       COMMENT "Building rust-cca"
       USES_TERMINAL VERBATIM)
     add_dependencies(c10_cuda rust_cca_build)
+    target_sources(c10_cuda PRIVATE RustCachingAllocator.cpp)
+    target_compile_definitions(c10_cuda PRIVATE USE_RUST_CCA)
+    target_include_directories(c10_cuda PRIVATE "${RUST_CCA_DIR}/crates/cca-capi/include")
     # Keep the Rust runtime's symbols out of libc10_cuda's exports.
     target_link_libraries(c10_cuda PRIVATE "${RUST_CCA_LIB}" pthread dl m
                           "-Wl,--exclude-libs,libcca_capi.a")
