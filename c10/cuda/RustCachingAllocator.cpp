@@ -25,11 +25,13 @@
 
 #include <cca.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -43,6 +45,7 @@ namespace {
 
 using c10::CachingAllocator::Stat;
 using c10::CachingAllocator::StatArray;
+using c10::CachingDeviceAllocator::AnnotationEntry;
 using Context = std::shared_ptr<GatheredContext>;
 
 // An exception thrown by a host callback. Callbacks must not unwind into
@@ -115,6 +118,10 @@ cca_mempool_id pool(const MempoolId_t& id) {
   return {id.first, id.second};
 }
 
+cca_str str(const std::string& s) {
+  return {s.data(), s.size()};
+}
+
 std::string str(cca_str s) {
   return s.len ? std::string(s.data, s.len) : std::string();
 }
@@ -126,6 +133,10 @@ uintptr_t raw(cudaStream_t stream) {
 cudaStream_t stream(uintptr_t raw) {
   // NOLINTNEXTLINE(performance-no-int-to-ptr)
   return reinterpret_cast<cudaStream_t>(raw);
+}
+
+Context context(void* p) {
+  return p ? *static_cast<Context*>(p) : nullptr;
 }
 
 c10::DeviceIndex currentDevice() {
@@ -318,6 +329,12 @@ cca_host makeHost() {
   return h;
 }
 
+// A heap-held std::function handed to the library with a matching drop.
+template <typename Fn>
+void dropFunction(void* p) {
+  delete static_cast<Fn*>(p);
+}
+
 Stat stat(const cca_stat& s) {
   Stat out;
   out.current = s.current;
@@ -359,6 +376,23 @@ DeviceStats deviceStats(const cca_device_stats& s) {
         stats(p.reserved_bytes);
   }
   return out;
+}
+
+TraceEntry traceEntry(const cca_trace_entry& e) {
+  TraceEntry te(
+      static_cast<TraceEntry::Action>(e.action),
+      e.device,
+      e.addr,
+      e.size,
+      stream(e.stream),
+      {e.mempool.first, e.mempool.second},
+      0,
+      context(e.context),
+      str(e.compile_context),
+      str(e.user_metadata));
+  te.time_.t_ = e.time_us;
+  te.internal_metadata_ = str(e.internal_metadata);
+  return te;
 }
 
 class RustCachingAllocator : public CUDAAllocator {
@@ -599,6 +633,301 @@ class RustCachingAllocator : public CUDAAllocator {
     check(cca_reset_peak_stats(a(), device));
   }
 
+  // ---- history and snapshots ----
+
+  void recordHistory(
+      bool enabled,
+      CreateContextFn context_recorder,
+      size_t alloc_trace_max_entries,
+      RecordContext when,
+      bool clearHistory,
+      const std::vector<std::string>& skip_actions) override {
+    std::vector<cca_str> skip;
+    skip.reserve(skip_actions.size());
+    for (const auto& s : skip_actions) {
+      skip.push_back(str(s));
+    }
+    cca_context_recorder recorder = nullptr;
+    if (context_recorder) {
+      recorder = [](void* fn) -> void* {
+        return guarded<void*>(nullptr, [&]() -> void* {
+          Context ctx = reinterpret_cast<CreateContextFn>(fn)();
+          return ctx ? new Context(std::move(ctx)) : nullptr;
+        });
+      };
+    }
+    check(cca_record_history(
+        a(),
+        enabled,
+        recorder,
+        reinterpret_cast<void*>(context_recorder),
+        alloc_trace_max_entries,
+        static_cast<int>(when),
+        clearHistory,
+        skip.data(),
+        skip.size()));
+    record_history_ = enabled;
+  }
+
+  bool isHistoryEnabled() override {
+    bool out = false;
+    check(cca_is_history_enabled(a(), currentDevice(), &out));
+    return out;
+  }
+
+  void recordAnnotation(
+      const std::vector<std::pair<std::string, std::string>>& md) override {
+    if (!record_history_) {
+      return;
+    }
+    std::vector<cca_str_pair> pairs;
+    pairs.reserve(md.size());
+    for (const auto& [k, v] : md) {
+      pairs.push_back({str(k), str(v)});
+    }
+    cca_record_annotation(a(), currentDevice(), pairs.data(), pairs.size());
+    rethrowPending();
+  }
+
+  // As in the C++ allocator, compile contexts are only kept while history is
+  // recorded.
+  void pushCompileContext(std::string& md) override {
+    if (record_history_) {
+      cca_push_compile_context(str(md));
+    }
+  }
+
+  void popCompileContext() override {
+    if (record_history_) {
+      cca_pop_compile_context();
+    }
+  }
+
+  bool supportsUserMetadata() override {
+    return true;
+  }
+
+  void setUserMetadata(const std::string& metadata) override {
+    cca_set_user_metadata(str(metadata));
+  }
+
+  std::string getUserMetadata() override {
+    std::string out(cca_user_metadata(nullptr, 0), '\0');
+    cca_user_metadata(out.data(), out.size());
+    return out;
+  }
+
+  void annotateMemory(const void* ptr, const std::string& metadata) override {
+    check(cca_annotate_memory(a(), ptr, str(metadata)));
+  }
+
+  std::shared_ptr<GatheredContext> getContextForPointer(
+      const void* ptr) override {
+    auto* x = created();
+    if (!x) {
+      return nullptr;
+    }
+    Context out;
+    cca_context_for_pointer(
+        x,
+        ptr,
+        [](void* out, void* ctx) {
+          *static_cast<Context*>(out) = context(ctx);
+        },
+        &out);
+    return out;
+  }
+
+  SnapshotInfo snapshot(MempoolId_t mempool_id, bool include_traces) override {
+    SnapshotInfo result;
+    if (auto* x = created()) {
+      std::unique_ptr<cca_snapshot, void (*)(cca_snapshot*)> s(
+          cca_snapshot_take(x, pool(mempool_id), include_traces),
+          cca_snapshot_free);
+      TORCH_INTERNAL_ASSERT(s, cca_last_error());
+      for (size_t i = 0; i < cca_snapshot_num_annotations(s.get()); i++) {
+        const auto& an = *cca_snapshot_annotation(s.get(), i);
+        AnnotationEntry ae(an.device, 0);
+        ae.time_.t_ = an.time_us;
+        for (size_t j = 0; j < an.len; j++) {
+          ae.recordUserMetadata(
+              str(an.metadata[j].key), str(an.metadata[j].value));
+        }
+        result.external_annotations.push_back(std::move(ae));
+      }
+      for (size_t d = 0; d < cca_snapshot_num_traces(s.get()); d++) {
+        auto& trace = result.device_traces.emplace_back();
+        for (size_t i = 0; i < cca_snapshot_trace_len(s.get(), d); i++) {
+          trace.push_back(traceEntry(*cca_snapshot_trace_entry(s.get(), d, i)));
+        }
+      }
+      for (size_t i = 0; i < cca_snapshot_num_segments(s.get()); i++) {
+        const auto& seg = *cca_snapshot_segment(s.get(), i);
+        SegmentInfo& si = result.segments.emplace_back();
+        si.device = seg.device;
+        si.registration_counter = seg.registration_counter;
+        si.address = seg.address;
+        si.total_size = seg.total_size;
+        si.requested_size = seg.requested_size;
+        si.allocated_size = seg.allocated_size;
+        si.active_size = seg.active_size;
+        si.stream = stream(seg.stream);
+        si.is_large = seg.is_large;
+        si.is_expandable = seg.is_expandable;
+        si.expandable_segment_base = seg.expandable_segment_base;
+        si.expandable_reservation_size = seg.expandable_reservation_size;
+        si.expandable_segment_size = seg.expandable_segment_size;
+        si.expandable_segment_handle_type = seg.expandable_segment_handle_type;
+        si.owner_private_pool_id = {
+            seg.owner_private_pool_id.first, seg.owner_private_pool_id.second};
+        si.context_when_allocated = context(seg.context_when_allocated);
+        for (size_t j = 0; j < seg.num_blocks; j++) {
+          const auto& b = seg.blocks[j];
+          BlockInfo& bi = si.blocks.emplace_back();
+          bi.size = b.size;
+          bi.requested_size = b.requested_size;
+          bi.allocated = b.allocated;
+          bi.active = b.active;
+          bi.context_when_allocated = context(b.context_when_allocated);
+        }
+      }
+    }
+
+    auto& md = result.config_metadata;
+    md.garbage_collection_threshold =
+        AcceleratorConfig::garbage_collection_threshold();
+    md.max_split_size = AcceleratorConfig::max_split_size();
+    md.pinned_num_register_threads =
+        CUDAAllocatorConfig::pinned_num_register_threads();
+    md.expandable_segments = CUDAAllocatorConfig::expandable_segments();
+    md.release_lock_on_malloc =
+        CUDAAllocatorConfig::release_lock_on_cudamalloc();
+    md.pinned_use_host_register =
+        CUDAAllocatorConfig::pinned_use_cuda_host_register();
+    md.last_allocator_settings = AcceleratorConfig::last_allocator_settings();
+    md.graph_capture_record_stream_reuse =
+        CUDAAllocatorConfig::graph_capture_record_stream_reuse();
+    md.roundup_power2_divisions = AcceleratorConfig::roundup_power2_divisions();
+    md.max_round_threshold = AcceleratorConfig::pinned_max_round_threshold();
+    md.max_cached_size = AcceleratorConfig::pinned_max_cached_size();
+    return result;
+  }
+
+  // ---- observers and hooks ----
+
+  void attachOutOfMemoryObserver(OutOfMemoryObserver observer) override {
+    using Fn = OutOfMemoryObserver;
+    cca_attach_oom_observer(
+        a(),
+        [](void* f,
+           int64_t device,
+           size_t size,
+           size_t total,
+           size_t device_free) {
+          guarded([&] {
+            (*static_cast<Fn*>(f))(device, size, total, device_free);
+          });
+        },
+        new Fn(std::move(observer)),
+        dropFunction<Fn>);
+  }
+
+  void attachOomRejectionObserver(OomRejectionObserver observer) override {
+    using Fn = OomRejectionObserver;
+    cca_attach_oom_rejection_observer(
+        a(),
+        [](void* f,
+           int64_t device,
+           size_t size,
+           size_t allocated,
+           size_t total) {
+          // Runs on a library thread: there is no caller to rethrow to.
+          try {
+            (*static_cast<Fn*>(f))(device, size, allocated, total);
+          } catch (const std::exception& e) {
+            LOG(ERROR) << "Exception in OOM rejection observer: " << e.what();
+          } catch (...) {
+            LOG(ERROR) << "Unknown exception in OOM rejection observer";
+          }
+        },
+        new Fn(std::move(observer)),
+        dropFunction<Fn>);
+  }
+
+  void attachAllocatorTraceTracker(AllocatorTraceTracker tracker) override {
+    using Fn = AllocatorTraceTracker;
+    cca_attach_trace_tracker(
+        a(),
+        [](void* f, const cca_trace_entry* e) {
+          guarded([&] { (*static_cast<Fn*>(f))(traceEntry(*e)); });
+        },
+        new Fn(std::move(tracker)),
+        dropFunction<Fn>);
+  }
+
+  void setAllocFailReclaimHook(AllocFailReclaimHook hook) override {
+    using Fn = AllocFailReclaimHook;
+    if (!hook) {
+      cca_set_reclaim_hook(a(), nullptr, nullptr, nullptr);
+      return;
+    }
+    cca_set_reclaim_hook(
+        a(),
+        [](void* f,
+           const cca_reclaim_context* c,
+           const cca_reclaim_candidate* cands,
+           size_t num,
+           size_t* out_ids,
+           size_t* num_out) {
+          *num_out = 0;
+          // As in the C++ allocator, a failing hook means the full release.
+          try {
+            DeviceStats stats = deviceStats(*c->stats);
+            ReclaimContext ctx{
+                c->device,
+                stream(c->stream),
+                c->requested_size,
+                c->alloc_size,
+                c->total_reserved,
+                c->has_allowed_memory_maximum
+                    ? std::optional<size_t>(c->allowed_memory_maximum)
+                    : std::nullopt,
+                &stats,
+                c->device_total_memory,
+                c->is_small_pool,
+                c->is_expandable_segments_active};
+            std::vector<ReclaimCandidate> candidates;
+            candidates.reserve(num);
+            for (size_t i = 0; i < num; i++) {
+              const auto& k = cands[i];
+              candidates.push_back(
+                  {k.id,
+                   stream(k.stream),
+                   k.size,
+                   k.reclaimable_bytes,
+                   k.age,
+                   k.is_expandable,
+                   k.is_small_pool,
+                   k.is_whole_segment});
+            }
+            auto ids = (*static_cast<Fn*>(f))(ctx, candidates);
+            *num_out = std::min(ids.size(), num);
+            std::copy_n(ids.begin(), *num_out, out_ids);
+          } catch (const std::exception& e) {
+            TORCH_WARN_ONCE(
+                "Alloc-fail reclaim hook threw; falling back to the full cache "
+                "release: ",
+                e.what());
+          } catch (...) {
+            TORCH_WARN_ONCE(
+                "Alloc-fail reclaim hook threw; falling back to the full cache "
+                "release.");
+          }
+        },
+        new Fn(std::move(hook)),
+        dropFunction<Fn>);
+  }
+
   // ---- not implemented yet ----
 
   void enablePeerAccess(
@@ -637,33 +966,6 @@ class RustCachingAllocator : public CUDAAllocator {
     notSupportedYet("Checkpointing");
   }
 
-  SnapshotInfo snapshot(MempoolId_t /*mempool_id*/, bool /*include_traces*/)
-      override {
-    notSupportedYet("Snapshots");
-  }
-
-  void recordHistory(
-      bool /*enabled*/,
-      CreateContextFn /*context_recorder*/,
-      size_t /*alloc_trace_max_entries*/,
-      RecordContext /*when*/,
-      bool /*clearHistory*/,
-      const std::vector<std::string>& /*skip_actions*/) override {
-    notSupportedYet("Memory history");
-  }
-
-  void attachOutOfMemoryObserver(OutOfMemoryObserver /*observer*/) override {
-    notSupportedYet("Observers");
-  }
-
-  void attachOomRejectionObserver(OomRejectionObserver /*observer*/) override {
-    notSupportedYet("Observers");
-  }
-
-  void attachAllocatorTraceTracker(AllocatorTraceTracker /*tracker*/) override {
-    notSupportedYet("Observers");
-  }
-
   // ---- copies ----
 
   cudaError_t memcpyAsync(
@@ -698,6 +1000,7 @@ class RustCachingAllocator : public CUDAAllocator {
   c10::once_flag create_once_;
   std::atomic<cca_allocator*> a_{nullptr};
   bool enable_ = true;
+  std::atomic<bool> record_history_{false};
 };
 
 // Constructed on first use (BackendStaticInitializer runs in another
