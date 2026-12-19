@@ -80,6 +80,27 @@ if(NOT BUILD_LIBTORCHLESS)
   endif()
   target_compile_definitions(c10_cuda PRIVATE PYTORCH_C10_DRIVER_API_SUPPORTED)
 
+  if(USE_RUST_CCA)
+    # The allocator is a Rust staticlib built by cargo (crate cca-capi) from a
+    # rust-cca checkout; cargo's own dependency tracking decides what rebuilds.
+    get_filename_component(_rust_cca_default "${CMAKE_SOURCE_DIR}/../rust-cca" ABSOLUTE)
+    set(RUST_CCA_DIR "${_rust_cca_default}" CACHE PATH "rust-cca checkout")
+    find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{CARGO_HOME}/bin" "$ENV{HOME}/.cargo/bin" REQUIRED)
+    set(RUST_CCA_TARGET_DIR "${CMAKE_BINARY_DIR}/rust-cca")
+    set(RUST_CCA_LIB "${RUST_CCA_TARGET_DIR}/release/libcca_capi.a")
+    add_custom_target(rust_cca_build
+      COMMAND "${CARGO_EXECUTABLE}" build --release --locked -p cca-capi
+              --target-dir "${RUST_CCA_TARGET_DIR}"
+      WORKING_DIRECTORY "${RUST_CCA_DIR}"
+      BYPRODUCTS "${RUST_CCA_LIB}"
+      COMMENT "Building rust-cca"
+      USES_TERMINAL VERBATIM)
+    add_dependencies(c10_cuda rust_cca_build)
+    # Keep the Rust runtime's symbols out of libc10_cuda's exports.
+    target_link_libraries(c10_cuda PRIVATE "${RUST_CCA_LIB}" pthread dl m
+                          "-Wl,--exclude-libs,libcca_capi.a")
+  endif()
+
   target_include_directories(
       c10_cuda PUBLIC
       $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../..>
