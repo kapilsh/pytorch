@@ -1281,7 +1281,7 @@ CUDAAllocator* allocator() {
 }
 
 bool enabledByEnv() {
-  return c10::utils::get_env("PYTORCH_CUDA_RUST_ALLOCATOR") == "1";
+  return c10::utils::get_env("PYTORCH_CUDA_RUST_ALLOCATOR") != "0";
 }
 
 bool mappedBySelf(const void* ptr) {
