@@ -106,12 +106,6 @@ void check(cca_status status) {
   TORCH_INTERNAL_ASSERT(false, msg);
 }
 
-[[noreturn]] void notSupportedYet(const char* what) {
-  C10_THROW_ERROR(
-      NotImplementedError,
-      std::string(what) + " not supported by the Rust CUDA allocator yet");
-}
-
 // Owns an array the library allocated with malloc.
 struct FreeDeleter {
   void operator()(void* p) const {
@@ -1160,15 +1154,39 @@ class RustCachingAllocator : public CUDAAllocator {
         mapped_ranges.size()));
   }
 
-  // ---- not implemented yet ----
+  // ---- IPC and peers ----
 
-  void enablePeerAccess(
-      c10::DeviceIndex /*dev*/,
-      c10::DeviceIndex /*dev_to_access*/) override {
-    notSupportedYet("Peer access");
+  ShareableHandle getShareIpcHandle(void* ptr) override {
+    ptrdiff_t offset = 0;
+    uint8_t* bytes = nullptr;
+    size_t len = 0;
+    check(cca_share_ipc_handle(a(), ptr, &offset, &bytes, &len));
+    const auto owner = own(bytes);
+    return {offset, std::string(reinterpret_cast<char*>(bytes), len)};
   }
 
-  // ---- copies ----
+  ShareableHandle shareIpcHandle(void* ptr) override {
+    return getShareIpcHandle(ptr);
+  }
+
+  std::shared_ptr<void> getIpcDevPtr(std::string handle) override {
+    cca_ipc_mapping* mapping = nullptr;
+    void* ptr = nullptr;
+    check(cca_ipc_open(
+        a(),
+        currentDevice(),
+        reinterpret_cast<const uint8_t*>(handle.data()),
+        handle.size(),
+        &mapping,
+        &ptr));
+    return std::shared_ptr<void>(
+        ptr, [mapping](void*) { cca_ipc_close(mapping); });
+  }
+
+  void enablePeerAccess(c10::DeviceIndex dev, c10::DeviceIndex dev_to_access)
+      override {
+    check(cca_enable_peer_access(a(), dev, dev_to_access));
+  }
 
   cudaError_t memcpyAsync(
       void* dst,
@@ -1185,6 +1203,24 @@ class RustCachingAllocator : public CUDAAllocator {
     }
     // Without p2p, only cudaMemcpyPeerAsync handles memory not from cudaMalloc.
     return cudaMemcpyPeerAsync(dst, dstDevice, src, srcDevice, count, s);
+  }
+
+  std::optional<AllocationStreamInfo> allocation_stream_info(
+      const void* ptr) const override {
+    auto* x = created();
+    uintptr_t s = 0;
+    int8_t device = 0;
+    uint64_t capture_id = 0;
+    bool is_private_pool = false;
+    if (!ptr || !x ||
+        !cca_allocation_stream_info(
+            x, ptr, &s, &device, &capture_id, &is_private_pool)) {
+      return std::nullopt;
+    }
+    return AllocationStreamInfo{
+        cuda::getStreamFromExternal(stream(s), device),
+        capture_id,
+        is_private_pool};
   }
 
   std::string name() override {
