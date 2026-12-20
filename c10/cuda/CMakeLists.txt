@@ -80,6 +80,11 @@ if(NOT BUILD_LIBTORCHLESS)
   endif()
   target_compile_definitions(c10_cuda PRIVATE PYTORCH_C10_DRIVER_API_SUPPORTED)
 
+  if(USE_RUST_CCA)
+    set(RUST_CCA_DIR "${CMAKE_SOURCE_DIR}/../rust-cca" CACHE PATH "rust-cca checkout")
+    include("${RUST_CCA_DIR}/pytorch/rust-cca.cmake")
+  endif()
+
   target_include_directories(
       c10_cuda PUBLIC
       $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../..>
