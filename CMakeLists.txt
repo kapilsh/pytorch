@@ -401,6 +401,10 @@ cmake_dependent_option(USE_CUFILE "Use cuFile" ON "USE_CUDA OR USE_ROCM;NOT WIN3
 option(USE_FBGEMM "Use FBGEMM (quantized 8-bit server operators)" ON)
 option(USE_KINETO "Use Kineto profiling library" ON)
 option(USE_CUPTI_SO "Use CUPTI as a shared library" ON)
+cmake_dependent_option(
+  USE_RUST_CCA
+  "Use the Rust CUDA caching allocator from RUST_CCA_DIR"
+  OFF "USE_CUDA;NOT USE_ROCM;UNIX" OFF)
 option(USE_GFLAGS "Use GFLAGS" OFF)
 option(USE_GLOG "Use GLOG" OFF)
 option(USE_MAGMA "Use MAGMA" ON)

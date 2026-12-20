@@ -20,6 +20,10 @@
 #include <c10/util/hash.h>
 #include <c10/util/static_tracepoint.h>
 
+#ifdef USE_RUST_CCA
+#include <RustCachingAllocator.h>
+#endif
+
 #if defined(PYTORCH_C10_DRIVER_API_SUPPORTED) || defined(USE_ROCM)
 #if defined(PYTORCH_C10_DRIVER_API_SUPPORTED)
 #include <c10/cuda/driver_api.h>
@@ -6254,6 +6258,11 @@ void local_raw_delete(void* ptr) {
 } // namespace Native
 
 bool isMappedByNativeAllocator(const void* ptr) {
+#ifdef USE_RUST_CCA
+  if (get() == Rust::allocator()) {
+    return Rust::mappedBySelf(ptr);
+  }
+#endif
   return Native::allocator.mappedBySelf(ptr);
 }
 
@@ -6267,6 +6276,12 @@ void markCaptureBegin(
     c10::DeviceIndex device,
     const CaptureRegistration& registration) {
   auto* current_allocator = CUDACachingAllocator::get();
+#ifdef USE_RUST_CCA
+  if (current_allocator == CUDACachingAllocator::Rust::allocator()) {
+    CUDACachingAllocator::Rust::markCaptureBegin(device, registration);
+    return;
+  }
+#endif
   if (current_allocator == &CUDACachingAllocator::Native::allocator) {
     CUDACachingAllocator::Native::allocator.markCaptureBegin(
         device, registration);
@@ -6277,6 +6292,11 @@ void markCaptureBegin(
 
 size_t markCaptureEnd(c10::DeviceIndex device, CaptureId_t capture_id) {
   auto* current_allocator = CUDACachingAllocator::get();
+#ifdef USE_RUST_CCA
+  if (current_allocator == CUDACachingAllocator::Rust::allocator()) {
+    return CUDACachingAllocator::Rust::markCaptureEnd(device, capture_id);
+  }
+#endif
   if (current_allocator == &CUDACachingAllocator::Native::allocator) {
     return CUDACachingAllocator::Native::allocator.markCaptureEnd(
         device, capture_id);
@@ -6343,6 +6363,11 @@ struct BackendStaticInitializer {
       }
     }
     // Default fallback allocator.
+#ifdef USE_RUST_CCA
+    if (Rust::enabledByEnv()) {
+      return Rust::allocator();
+    }
+#endif
     return &Native::allocator;
   }
 
@@ -6403,11 +6428,20 @@ void setDefaultExpandableSegmentReserveFractionForClass(
 }
 
 size_t getExpandableSegmentsReservedBytes() {
-  return g_expandable_segments_reserved_bytes.load(std::memory_order_relaxed);
+  size_t bytes =
+      g_expandable_segments_reserved_bytes.load(std::memory_order_relaxed);
+#ifdef USE_RUST_CCA
+  bytes += Rust::expandableSegmentsReservedBytes();
+#endif
+  return bytes;
 }
 
 size_t getExpandableSegmentsCount() {
-  return g_expandable_segments_count.load(std::memory_order_relaxed);
+  size_t count = g_expandable_segments_count.load(std::memory_order_relaxed);
+#ifdef USE_RUST_CCA
+  count += Rust::expandableSegmentsCount();
+#endif
+  return count;
 }
 } // namespace cuda::CUDACachingAllocator
 } // namespace c10
